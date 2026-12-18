@@ -854,8 +854,9 @@ private:
         }
 
         // ---- 待机自发行为：一个会自己转的环（看左看右 → 无聊 → 哈欠 → 打盹 → 醒）----
-        // quiet = 真·没人理（空闲、没在害羞、没有情绪脸）才自己玩；一有交互就重置
-        const bool quiet = idle && !shy && !emo;
+        // quiet = 真·没人理（空闲、没在害羞、没有情绪脸、没在玩游戏）才自己玩；一有交互就重置
+        // 追光点游戏是明确互动：游戏期间不东张西望、不犯困打盹、不响咕噜声，退出后重新计时。
+        const bool quiet = idle && !shy && !emo && !CbotGame().active.load();
         if (!quiet) {
             if (dozing_) {
                 ESP_LOGI(TAG, "醒了（有交互）");
