@@ -32,12 +32,88 @@
 #include <esp_timer.h>
 #include <lvgl.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 
 #include "application.h"
 #include "assets.h"
 #include "config.h"
+#include "cardboard_mood.h"
+#include "cardboard_game.h"
+
+// 5x7 点阵字模（行主序：7 行，每行低 5 位 bit4..bit0 = 左到右 5 列）。
+// ★ 这张表和测试站 face-lab 的状态页预览逐字节相同，改一边就要改另一边 —— 保证「预览=真机」。
+// 索引：0-9 是 '0'-'9'，10-35 是 'A'-'Z'，36 空格，37 冒号。
+static constexpr uint8_t kCbotFont[38][7] = {
+    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
+    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
+    {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, // 2
+    {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}, // 3
+    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
+    {0x1F,0x10,0x10,0x1E,0x01,0x01,0x1E}, // 5
+    {0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E}, // 6
+    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
+    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
+    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E}, // 9
+    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
+    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // B
+    {0x0F,0x10,0x10,0x10,0x10,0x10,0x0F}, // C
+    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E}, // D
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // E
+    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // F
+    {0x0F,0x10,0x10,0x17,0x11,0x11,0x0E}, // G
+    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // H
+    {0x1F,0x04,0x04,0x04,0x04,0x04,0x1F}, // I
+    {0x07,0x01,0x01,0x01,0x01,0x11,0x0E}, // J
+    {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // K
+    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // L
+    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M
+    {0x11,0x19,0x19,0x15,0x13,0x13,0x11}, // N
+    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // O
+    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P
+    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // Q
+    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // R
+    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // S
+    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // T
+    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // U
+    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // V
+    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // W
+    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // X
+    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // Y
+    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // 空格
+    {0x00,0x04,0x04,0x00,0x04,0x04,0x00}, // :
+};
+
+// 12x12 汉字点阵（每行 12 位，bit11..bit0 = 左到右 12 列）。用黑体 21px 渲染到 24x24 再
+// 2x2 多数决降采样生成。索引顺序：0内 1心 2状 3态 4精 5力 6情 7亲 8密 9离 10开 11分
+// 12钟 13困 14了 15难 16过 17爱 18你 19一 20般。
+// ★ 与测试站 mood-preview.js 的 HANZI 表逐字节相同，改一边就要改另一边 —— 保证预览=真机。
+static constexpr uint16_t kCbotHanzi[21][12] = {
+  {0x0040,0x03FC,0x07FC,0x0644,0x0664,0x0694,0x0704,0x0604,0x060C,0x0008,0x0000,0x0000},
+  {0x0040,0x0060,0x0000,0x0288,0x0684,0x0686,0x0480,0x0088,0x00F8,0x0000,0x0000,0x0000},
+  {0x0130,0x0514,0x0510,0x01FE,0x0130,0x0330,0x0528,0x0168,0x0144,0x0080,0x0000,0x0000},
+  {0x0040,0x07FC,0x00A0,0x0090,0x034C,0x0404,0x0228,0x0784,0x04F8,0x0000,0x0000,0x0000},
+  {0x0310,0x07FC,0x0738,0x077C,0x0378,0x03FC,0x077C,0x037C,0x0344,0x0008,0x0000,0x0000},
+  {0x0040,0x0040,0x03FC,0x0044,0x0044,0x00C4,0x0084,0x0184,0x031C,0x0010,0x0000,0x0000},
+  {0x027C,0x027C,0x077C,0x06FE,0x0678,0x027C,0x027C,0x027C,0x024C,0x0040,0x0000,0x0000},
+  {0x0040,0x03FC,0x0090,0x07FC,0x0060,0x03FC,0x0060,0x0368,0x0664,0x0040,0x0000,0x0000},
+  {0x0040,0x07FC,0x0050,0x02B4,0x02CC,0x07F0,0x0260,0x036C,0x03FC,0x0000,0x0000,0x0000},
+  {0x0040,0x03FC,0x02E0,0x0294,0x03FC,0x03FC,0x07FC,0x07F4,0x068C,0x0004,0x0000,0x0000},
+  {0x03FC,0x0090,0x0090,0x0090,0x07FE,0x0090,0x0090,0x0110,0x0210,0x0010,0x0000,0x0000},
+  {0x00A0,0x0190,0x0118,0x020C,0x05F8,0x0088,0x0098,0x0198,0x0330,0x0000,0x0000,0x0000},
+  {0x0210,0x0310,0x077C,0x0754,0x0354,0x07FC,0x0354,0x0390,0x0310,0x0010,0x0000,0x0000},
+  {0x03FC,0x0604,0x0644,0x07F4,0x06C4,0x06D4,0x0744,0x0604,0x07FC,0x0004,0x0000,0x0000},
+  {0x03F8,0x03F8,0x0030,0x0060,0x0040,0x0040,0x0040,0x0040,0x00C0,0x0080,0x0000,0x0000},
+  {0x0010,0x07C0,0x017C,0x05D8,0x03FC,0x0358,0x037C,0x06D8,0x047E,0x0000,0x0000,0x0000},
+  {0x0008,0x0208,0x00FC,0x0608,0x0748,0x0348,0x0308,0x0338,0x07FC,0x007C,0x0000,0x0000},
+  {0x03FC,0x03C8,0x0148,0x07FC,0x03FC,0x0080,0x01F8,0x0250,0x04FC,0x010C,0x0000,0x0000},
+  {0x0160,0x037C,0x027C,0x06B4,0x0230,0x0278,0x02B4,0x02B0,0x0230,0x0020,0x0000,0x0000},
+  {0x0000,0x0000,0x0000,0x0000,0x07FE,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000},
+  {0x0118,0x03A8,0x02A8,0x03A6,0x07BC,0x02A4,0x0798,0x0498,0x04AC,0x0040,0x0000,0x0000},
+};
 
 class CardboardEyes {
 public:
@@ -104,6 +180,15 @@ public:
     // 任意任务都能调：只写标志，真正的 LVGL 操作在 Tick() 里做
     void OnPet() { shy_req_ = true; }
 
+    // 内心状态页：摸头时弹出来显示 energy/mood/bond 约 3 秒。
+    // 跨任务安全：只写 volatile 时间戳，LVGL 操作在 Tick() 里做。
+    // 任何交互（说话/害羞/情绪/红外追手）都会提前结束它，不挡正常互动。
+    void ShowStatus(uint32_t ms = 3000) { status_ms_ = ms; status_req_ = true; }
+
+    // 连摸 5 下彩蛋：做一张"被挠痒痒"的开心笑脸，约 2.6 秒。
+    // 跨任务安全：只写 volatile 标志，LVGL 操作在 Tick() 里做。
+    void OnTickle() { tickle_req_ = true; }
+
     // 上游 Display::SetEmotion() 转进来的情绪名（服务端 llm 消息的 emotion 字段、休眠、告警都走这里）。
     // ⚠️ 现在默认没有任何调用者（见文件顶部：整屏情绪脸关闭，语音时用上游左下角小表情）。
     // 打开 cardboard_oled_display.h 的 kFullscreenEmotion 就会重新接上，逻辑不用改。
@@ -132,6 +217,9 @@ public:
     // 红外方向：-1 手在左、+1 手在右、0 没有。只在有表情包时用来让瞳孔跟手。
     void SetGazeSource(std::function<int()> source) { gaze_ = std::move(source); }
 
+    // 打盹开始时回调（板子里播犯困咕噜声）。在 LVGL 任务里调用。
+    void SetSleepCallback(std::function<void()> cb) { sleep_callback_ = std::move(cb); }
+
 private:
     static constexpr const char* TAG = "CardboardEyes";
     // 128x64 上的坐标：眼睛中心 (44,30) 和 (84,30)，宽 26 高 30
@@ -145,6 +233,7 @@ private:
     static constexpr uint32_t kTickMs = 60;
     static constexpr uint32_t kBlinkCloseMs = 70;
     static constexpr uint32_t kShyMs = 2200;
+    static constexpr uint32_t kTickleMs = 2600;  // 连摸彩蛋笑脸停留
     static constexpr uint32_t kEmotionMs = 2200;   // 情绪脸停留多久（服务端每句话都会发 emotion，够看到）
     static constexpr uint32_t kBlinkMinGapMs = 2200, kBlinkMaxExtraMs = 3800;
 
@@ -163,6 +252,11 @@ private:
     static constexpr uint32_t kWakeFallbackMs = 420;        // 表情包里没有 wake 时，睁眼用多久
     static constexpr uint32_t kBoredAfterMs = 9000;         // 待机满多久才会"无聊"
     static constexpr uint32_t kBoredMs = 2000;              // 无聊脸停多久
+    // 持续内心驱动（2026-12-18）：犯困/无聊的"性格"随 NVS 里的状态变，不是固定值。
+    static constexpr uint32_t kDrowsyLowMs = 12000;         // 精力低：12 秒就犯困
+    static constexpr uint32_t kDrowsyHighMs = 45000;        // 精力足：45 秒才犯困
+    static constexpr uint32_t kSadMs = 2400;                // 委屈脸停多久
+    static constexpr uint32_t kLoveMs = 1800;              // 喜欢脸停多久
     static constexpr uint32_t kLookUpMs = 1700;             // 抬头看一眼
     static constexpr int kGazePx = 3;                       // 眼睛整体横移几像素（±1 格视线）
     static constexpr int kDrowsyEyeH = 13;                  // 困了：眼睛压到 30 的 45%，半闭状态
@@ -214,6 +308,12 @@ private:
     bool shown_ = false, shy_drawn_ = false, blinking_ = false;
     uint32_t shy_until_ = 0, blink_start_ = 0, next_blink_at_ = 0;
 
+    // 内心状态页（跨任务：req/ms volatile 由 robot 任务写；until/drawn 只在 LVGL 任务读写）
+    volatile bool status_req_ = false;
+    volatile uint32_t status_ms_ = 3000;
+    uint32_t status_until_ = 0;
+    bool status_drawn_ = false;
+
     // 待机自发行为（只在 LVGL 任务里读写）
     int idle_gaze_ = 0;            // 自己选的视线：-1 左 / 0 中 / +1 右
     uint32_t idle_next_at_ = 0;    // 下一次换动作
@@ -224,6 +324,11 @@ private:
     uint32_t wake_until_ = 0;      // 睁眼动画播到什么时候
     uint32_t bored_until_ = 0;     // 无聊脸停到什么时候
     uint32_t look_up_until_ = 0;   // 抬头看一眼到什么时候
+    uint32_t sad_until_ = 0;       // 低心情时的委屈脸（NVS 状态驱动）
+    uint32_t love_until_ = 0;     // 高亲密度偶尔冒出来的喜欢脸
+    volatile bool tickle_req_ = false;   // 连摸彩蛋（跨任务写标志）
+    uint32_t tickle_until_ = 0;          // 被挠痒痒笑脸窗口
+    std::function<void()> sleep_callback_;  // 打盹回调（播犯困声）
 
     // 情绪（SetEmotion 跨任务写：序号 + 名字 id；时间戳只在 LVGL 任务里算，避免跨任务时间戳下溢）
     volatile int emotion_id_ = 0;
@@ -247,6 +352,11 @@ private:
 
     static uint32_t Now() { return esp_timer_get_time() / 1000; }
     static bool Reached(uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; }
+    // 犯困等待时间随"精力"变：energy 0→12s，70→约 35s，100→45s（线性）。
+    static uint32_t DrowsyDelay() {
+        const int e = CardboardMood::GetInstance().energy();
+        return kDrowsyLowMs + (kDrowsyHighMs - kDrowsyLowMs) * static_cast<uint32_t>(e) / 100;
+    }
     // 时间窗语义：until 为 0 表示"这个动作没在播"（否则 0 会被当成早已过期，反而总是成立）
     static bool InWindow(uint32_t now, uint32_t until) {
         return until != 0 && static_cast<int32_t>(now - until) < 0;
@@ -371,6 +481,162 @@ private:
         lv_obj_invalidate(canvas_);
     }
 
+    // ---------- 内心状态页（2026-12-18）----------
+    // 直接画进同一块 ARGB8888 画布，复用表情的「反色」规则：lit=黑(屏上亮)、dark=白(屏上暗)。
+    // 用手工 5x7 点阵，不依赖 LVGL 字体 —— 且和测试站 face-lab 用同一份字模，预览=真机。
+    void StatusPixel(int x, int y, bool lit) {
+        face_argb_[y * DISPLAY_WIDTH + x] =
+            lit ? lv_color32_make(0, 0, 0, 255) : lv_color32_make(255, 255, 255, 255);
+    }
+
+    static const uint8_t* FontRows(char c) {
+        if (c >= '0' && c <= '9') return kCbotFont[c - '0'];
+        if (c >= 'A' && c <= 'Z') return kCbotFont[10 + (c - 'A')];
+        if (c == ' ') return kCbotFont[36];
+        if (c == ':') return kCbotFont[37];
+        return kCbotFont[36];
+    }
+
+    // 画一个 5x7 字符，scale 倍放大。返回下一个字符的 x。
+    int StatusChar(int x, int y, char c, int scale, bool lit) {
+        const uint8_t* rows = FontRows(c);
+        for (int r = 0; r < 7; r++) {
+            for (int col = 0; col < 5; col++) {
+                if ((rows[r] & (0x10 >> col)) == 0) continue;   // 每行低 5 位，bit4(0x10) 是最左列
+                for (int sy = 0; sy < scale; sy++) {
+                    for (int sx = 0; sx < scale; sx++) {
+                        const int px = x + col * scale + sx;
+                        const int py = y + r * scale + sy;
+                        if (px >= 0 && px < DISPLAY_WIDTH && py >= 0 && py < DISPLAY_HEIGHT) {
+                            StatusPixel(px, py, lit);
+                        }
+                    }
+                }
+            }
+        }
+        return x + 6 * scale;   // 字宽 5 + 列间距 1
+    }
+
+    int StatusText(int x, int y, const char* s, int scale, bool lit) {
+        int cx = x;
+        for (const char* p = s; *p != '\0'; p++) {
+            cx = StatusChar(cx, y, *p, scale, lit);
+        }
+        return cx;
+    }
+
+    // 画一个 12x12 汉字（字模索引见 kCbotHanzi）。返回下一个字的 x（字宽 12 + 间距 1）。
+    int StatusHanzi(int x, int y, int idx, bool lit) {
+        if (idx < 0 || idx >= 21) return x + 13;
+        const uint16_t* rows = kCbotHanzi[idx];
+        for (int r = 0; r < 12; r++) {
+            for (int col = 0; col < 12; col++) {
+                if ((rows[r] & (0x0800 >> col)) == 0) continue;   // bit11(0x800)=最左列
+                const int px = x + col, py = y + r;
+                if (px >= 0 && px < DISPLAY_WIDTH && py >= 0 && py < DISPLAY_HEIGHT) {
+                    StatusPixel(px, py, lit);
+                }
+            }
+        }
+        return x + 13;
+    }
+
+    // 画实心矩形（坐标左上 + 宽高，越界裁剪）
+    void StatusRect(int x, int y, int w, int h, bool lit) {
+        for (int yy = y; yy < y + h; yy++) {
+            for (int xx = x; xx < x + w; xx++) {
+                if (xx >= 0 && xx < DISPLAY_WIDTH && yy >= 0 && yy < DISPLAY_HEIGHT) {
+                    StatusPixel(xx, yy, lit);
+                }
+            }
+        }
+    }
+
+    // 清屏为暗（白），再画状态页。布局与测试站 face-lab 的状态页预览完全一致。
+    void DrawStatusPage() {
+        if (face_argb_ == nullptr || canvas_ == nullptr) {
+            return;   // 没有画布（表情包还没加载）就不画，等下一轮
+        }
+        // 底色：全暗 = lv_color_white = 屏上不亮
+        for (int i = 0; i < DISPLAY_WIDTH * DISPLAY_HEIGHT; i++) {
+            face_argb_[i] = lv_color32_make(255, 255, 255, 255);
+        }
+
+        const CardboardMood& m = CardboardMood::GetInstance();
+
+        // 三条：精力 / 心情 / 亲密（汉字 12x12，全部落在 y<48 的蓝白区）
+        // 标签 {4,5}=精力 {1,6}=心情 {7,8}=亲密
+        const int labels[3][2] = {{4, 5}, {1, 6}, {7, 8}};
+        const int vals[3] = {m.energy(), m.mood(), m.bond()};
+        const int bar_x = 30, bar_w = 72, bar_h = 9;
+        for (int i = 0; i < 3; i++) {
+            const int y = 4 + i * 15;   // 4 / 19 / 34，行高 12 + 间隔 3，末行到 46
+            int cx = StatusHanzi(2, y, labels[i][0], true);
+            StatusHanzi(cx, y, labels[i][1], true);
+            // 槽（暗底）+ 填充（val% 对应宽度）
+            StatusRect(bar_x, y + 2, bar_w, bar_h, false);
+            StatusRect(bar_x, y + 2, bar_w * vals[i] / 100, bar_h, true);
+            // 数值右对齐到屏边（数字仍是国际通用的阿拉伯数字）
+            char num[5];
+            std::snprintf(num, sizeof(num), "%d", vals[i]);
+            const int num_w = static_cast<int>(std::strlen(num)) * 6;
+            StatusText(DISPLAY_WIDTH - 2 - num_w, y + 3, num, 1, true);
+        }
+
+        // 底部琥珀区（y>=48）：左=心情词（两字），右=离开 N 分
+        // {13,14}=困了 {15,16}=难过 {17,18}=爱你 {10,1}=开心 {19,20}=一般
+        const int* word;
+        const int wSleep[2] = {13, 14}, wSad[2] = {15, 16}, wLove[2] = {17, 18},
+                  wHappy[2] = {10, 1}, wOk[2] = {19, 20};
+        if (m.energy() < 25) word = wSleep;
+        else if (m.mood() < 35) word = wSad;
+        else if (m.bond() > 70) word = wLove;
+        else if (m.energy() > 75 && m.mood() > 65) word = wHappy;
+        else word = wOk;
+        StatusHanzi(2, 49, word[0], true);
+        StatusHanzi(15, 49, word[1], true);
+
+        char away[8];
+        std::snprintf(away, sizeof(away), "%u", static_cast<unsigned>(m.away_seconds() / 60));
+        int ax = StatusHanzi(74, 49, 9, true);    // 离
+        ax = StatusHanzi(ax, 49, 10, true);       // 开
+        ax = StatusText(ax + 1, 52, away, 1, true);
+        StatusHanzi(ax + 1, 49, 11, true);        // 分
+
+        lv_obj_invalidate(canvas_);
+    }
+
+    // 追光点游戏画面（2026-12-18）：每帧重画——清屏、画一个会跑的实心球、顶部写分数。
+    // 球位置由 robot 任务写进 CbotGame()（atomic），这里只读；绘制走和状态页同一套反色规则。
+    void DrawGame() {
+        if (face_argb_ == nullptr || canvas_ == nullptr) return;
+        // 清屏为暗（白 = 灭）
+        for (int i = 0; i < DISPLAY_WIDTH * DISPLAY_HEIGHT; i++) {
+            face_argb_[i] = lv_color32_make(255, 255, 255, 255);
+        }
+        const auto& g = CbotGame();
+        // 顶部：分数（用 5x7 字模，scale=1）
+        char sc[16];
+        std::snprintf(sc, sizeof(sc), "SCORE %d", g.score.load());
+        StatusText(3, 2, sc, 1, true);
+        // 分隔线
+        StatusRect(2, 12, DISPLAY_WIDTH - 4, 1, true);
+        // 小球：半径 5 的实心圆（勾边用暗，让球更立体）
+        const int bx = std::max(6, std::min(DISPLAY_WIDTH - 7, g.ball_x.load()));
+        const int by = std::max(18, std::min(DISPLAY_HEIGHT - 7, g.ball_y.load()));
+        for (int dy = -5; dy <= 5; dy++) {
+            for (int dx = -5; dx <= 5; dx++) {
+                if (dx * dx + dy * dy <= 25) {
+                    StatusPixel(bx + dx, by + dy, true);
+                }
+            }
+        }
+        // 球心留一个亮点（暗色小点），像高光
+        StatusPixel(bx - 1, by - 1, false);
+        StatusPixel(bx, by - 1, false);
+        lv_obj_invalidate(canvas_);
+    }
+
     const char* EmotionFaceName() const {
         const int id = emotion_id_;
         if (id <= 0 || id > kEmotionCount) {
@@ -395,6 +661,9 @@ private:
     // 当前该显示哪张脸。优先级从"必须马上响应"到"待机小动作"：
     //   摸头 > 情绪 > 打盹(哈欠→闭眼) > 刚醒睁眼 > 无聊 > 抬头 > 眨眼 > 视线
     const char* DesiredFace(uint32_t now, bool shy, bool emo) const {
+        if (InWindow(now, tickle_until_)) {
+            return "laugh";              // 连摸彩蛋：被挠痒痒的开心笑脸
+        }
         if (shy) {
             return "pet";
         }
@@ -411,6 +680,12 @@ private:
         }
         if (InWindow(now, wake_until_)) {
             return "wake";                 // 眼睛一帧一帧睁开
+        }
+        if (InWindow(now, love_until_)) {
+            return "love";                 // 亲密度高时偶尔冒出来的喜欢脸
+        }
+        if (InWindow(now, sad_until_)) {
+            return "sad";                  // 心情低时的委屈脸
         }
         if (InWindow(now, bored_until_)) {
             return "bored";                // 半拉眼皮：无聊
@@ -527,6 +802,44 @@ private:
             shy_until_ = 0;
         }
 
+        // ---- 连摸 5 下彩蛋：被挠痒痒的笑脸（优先级高于状态页）----
+        if (tickle_req_) {
+            tickle_req_ = false;
+            tickle_until_ = now + kTickleMs;
+            status_until_ = 0;   // 彩蛋盖掉摸头弹出的状态页
+            status_req_ = false;
+            status_drawn_ = false;
+            ESP_LOGI(TAG, "连摸彩蛋：开心笑脸 %.1f 秒", kTickleMs / 1000.0f);
+        }
+
+        // ---- 内心状态页：摸头触发，最高显示优先级，任何交互提前结束 ----
+        if (status_req_) {
+            status_req_ = false;                       // 消费请求
+            status_until_ = now + status_ms_;
+            status_drawn_ = false;
+            ESP_LOGI(TAG, "状态页弹出 %u ms（energy=%d mood=%d bond=%d）",
+                     static_cast<unsigned>(status_ms_),
+                     CardboardMood::GetInstance().energy(),
+                     CardboardMood::GetInstance().mood(),
+                     CardboardMood::GetInstance().bond());
+        }
+        bool status_on = InWindow(now, status_until_);
+        if (status_on) {
+            // 交互打断：说话/聆听、情绪脸、红外追手、害羞，都让位给现实
+            const int hand = gaze_ ? gaze_() : 0;
+            const bool emo_pending = emotion_seq_ != emotion_seen_;
+            if (!idle || emo_pending || hand != 0) {
+                status_until_ = 0;
+                status_on = false;
+                ESP_LOGI(TAG, "状态页被打断（有交互）");
+            }
+        }
+        if (!status_on && status_drawn_) {
+            status_drawn_ = false;
+            // 状态页结束，强制让脸回到当前该显示的状态（清掉 face_cur_ 让下一帧重画）
+            face_cur_ = nullptr;
+        }
+
         // 情绪：序号变了就切一张脸 kEmotionMs（时间戳在这里算，别在 SetEmotion 里算）
         if (emotion_seq_ != emotion_seen_) {
             emotion_seen_ = emotion_seq_;
@@ -550,6 +863,7 @@ private:
             dozing_ = false;
             yawn_until_ = doze_until_ = wake_until_ = 0;
             bored_until_ = look_up_until_ = 0;
+            sad_until_ = love_until_ = 0;
             idle_since_ = 0;
             idle_gaze_ = 0;
             idle_next_at_ = now + 800;
@@ -575,15 +889,17 @@ private:
                 idle_gaze_ = hand;          // 手在附近：先跟着手（追手），手走了再自己看
                 idle_next_at_ = now + 1500;
                 idle_since_ = now;          // 有反应就算"有人理"，不会刚摸完就打盹
-            } else if (Reached(now, idle_since_ + kDrowsyAfterMs) && !InWindow(now, wake_until_)) {
+            } else if (Reached(now, idle_since_ + DrowsyDelay()) && !InWindow(now, wake_until_)) {
                 dozing_ = true;
                 yawn_until_ = now + kYawnMs;
                 doze_until_ = now + kYawnMs + kDozeMs;
                 idle_gaze_ = 0;             // 困了就不东张西望了
                 bored_until_ = look_up_until_ = 0;
+                sad_until_ = love_until_ = 0;
                 ESP_LOGI(TAG, "待机 %u 秒没人理，犯困：哈欠 %.1fs → 打盹 %u 秒",
                          static_cast<unsigned>((now - idle_since_) / 1000),
                          kYawnMs / 1000.0f, static_cast<unsigned>(kDozeMs / 1000));
+                if (sleep_callback_) sleep_callback_();   // 犯困咕噜声
             } else if (Reached(now, idle_next_at_)) {
                 // 每 1.7–4.2 秒换一个动作，比例大致 看左 34% / 看右 34% / 抬头 12% /
                 // 回正 6% / 无聊 14%（待机满 9 秒才出现）—— 一眼看不出规律
@@ -591,8 +907,22 @@ private:
                 const uint32_t r = esp_random() % 100;
                 bored_until_ = 0;
                 look_up_until_ = 0;
-                if (since >= kBoredAfterMs && r < 14) {
+                sad_until_ = 0;
+                love_until_ = 0;
+                // 持续内心：mood 低 → 无聊的一部分变成委屈脸；bond 高 → 偶尔冒喜欢脸。
+                const int mood = CardboardMood::GetInstance().mood();
+                const int bond = CardboardMood::GetInstance().bond();
+                const int boredPct = 14;              // 原本 14% 无聊
+                const int sadPct = mood < 40 ? (40 - mood) / 2 : 0;   // 心情越低委屈脸越多（最多 20%）
+                const int lovePct = bond > 60 ? (bond - 60) / 4 : 0;  // 越亲密越容易冒喜欢脸（最多 10%）
+                if (since >= kBoredAfterMs && r < static_cast<uint32_t>(sadPct)) {
+                    sad_until_ = now + kSadMs;
+                    idle_gaze_ = 0;
+                } else if (since >= kBoredAfterMs && r < static_cast<uint32_t>(sadPct + boredPct)) {
                     bored_until_ = now + kBoredMs;
+                    idle_gaze_ = 0;
+                } else if (since >= kBoredAfterMs && r < static_cast<uint32_t>(sadPct + boredPct + lovePct)) {
+                    love_until_ = now + kLoveMs;
                     idle_gaze_ = 0;
                 } else if (r < 26) {
                     look_up_until_ = now + kLookUpMs;
@@ -612,6 +942,12 @@ private:
                 if (look_up_until_ != 0 && static_cast<int32_t>(next - look_up_until_) < 0) {
                     next = look_up_until_ + 300;
                 }
+                if (sad_until_ != 0 && static_cast<int32_t>(next - sad_until_) < 0) {
+                    next = sad_until_ + 300;
+                }
+                if (love_until_ != 0 && static_cast<int32_t>(next - love_until_) < 0) {
+                    next = love_until_ + 300;
+                }
                 idle_next_at_ = next;
             }
         }
@@ -620,13 +956,15 @@ private:
         // 情绪同理，但只在「空闲」或「表情包里真有这张脸」时才抢字幕，不然说话时白白挡字幕
         const char* emo_face = EmotionFaceName();
         const bool emo_has_face = face_loaded_ && emo_face != nullptr && FindFace(emo_face) != nullptr;
-        const bool want = idle || shy || (emo && (idle || emo_has_face));
+        const bool game_on = CbotGame().active.load();
+        const bool want = idle || shy || status_on || game_on || (emo && (idle || emo_has_face));
         if (want != shown_) {
             shown_ = want;
             if (shown_) {
                 lv_obj_remove_flag(layer_, LV_OBJ_FLAG_HIDDEN);
                 next_blink_at_ = now + 1500;
-                ESP_LOGI(TAG, "显示眼睛（%s%s）", shy ? "害羞" : (emo ? EmotionName() : "空闲"),
+                ESP_LOGI(TAG, "显示眼睛（%s%s）",
+                         game_on ? "追光点游戏" : (status_on ? "状态页" : (shy ? "害羞" : (emo ? EmotionName() : "空闲"))),
                          face_loaded_ ? "，表情包" : "");
             } else {
                 lv_obj_add_flag(layer_, LV_OBJ_FLAG_HIDDEN);
@@ -636,6 +974,21 @@ private:
             }
         }
         if (!shown_) {
+            return;
+        }
+
+        // 追光点游戏：每帧重画小球（动态），优先级最高
+        if (game_on) {
+            DrawGame();
+            return;
+        }
+
+        // 状态页期间：画状态页（只画一次，静态内容），不眨眼不走表情动画
+        if (status_on) {
+            if (!status_drawn_) {
+                DrawStatusPage();
+                status_drawn_ = true;
+            }
             return;
         }
 
@@ -664,7 +1017,12 @@ private:
         }
         if (blinking_ && now - blink_start_ >= blink_ms) {
             blinking_ = false;
-            next_blink_at_ = now + kBlinkMinGapMs + esp_random() % kBlinkMaxExtraMs;
+            // 10% 概率来一次"双眨"（隔 180ms 再眨一下），像真人不经意的连眨。
+            if (esp_random() % 100 < 10) {
+                next_blink_at_ = now + 180;
+            } else {
+                next_blink_at_ = now + kBlinkMinGapMs + esp_random() % kBlinkMaxExtraMs;
+            }
         }
 
         if (face_loaded_) {

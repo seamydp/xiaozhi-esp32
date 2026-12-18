@@ -8,11 +8,15 @@
 #include "application.h"
 #include "boards/common/button.h"
 #include "config.h"
+#include "assets/lang_config.h"
 #include "cardboard_eyes.h"
+#include "cardboard_mood.h"
 #include "cardboard_oled_display.h"
 #include "cardboard_robot.h"
 
+#include <cJSON.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <string>
 #include <cstring>
 #include <cmath>
@@ -92,6 +96,20 @@ private:
     Button boot_button_;
     CardboardRobot* robot_ = nullptr;
     CardboardEyes eyes_;
+    uint32_t last_idle_sound_ms_ = 0;
+
+    // 待机拟声（2026-12-18）：不唤醒小智也有声音回应。只在空闲(idle)时播，
+    // 避免在听/说时自己的声音干扰唤醒与识别；1.2 秒内不重复（连摸时不会狂响）。
+    // PlaySound 内部会开功放并启动自动关功放的 timer，播完自己会关，不用手动管。
+    void PlayIdleSound(const std::string_view& ogg) {
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() != kDeviceStateIdle) return;
+        const uint32_t now = esp_timer_get_time() / 1000;
+        if (last_idle_sound_ms_ != 0 && now - last_idle_sound_ms_ < 1200) return;
+        last_idle_sound_ms_ = now;
+        app.GetAudioService().PlaySound(ogg);
+        ESP_LOGI(TAG, "待机拟声播放（%u 字节）", (unsigned)ogg.size());
+    }
 
     // 开机扫一遍 I2C（正着接、SDA/SCL 接反各一次），屏不亮时看日志分清是没接上还是接反、地址不对（2026-11-29）
     static void ScanI2c(gpio_num_t sda, gpio_num_t scl, const char* label) {
@@ -245,8 +263,9 @@ private:
             "self.robot.nod",
             "Make the robot nod its head gently, like a real person nodding. Call this naturally during "
             "conversation when you agree, confirm, thank someone, praise, or say something affirmative "
-            "(e.g. 'yes', 'sure', 'of course', '好的', '对', '没错', '谢谢'). Use it to make the robot feel "
-            "alive, but do not overuse it.",
+            "(e.g. 'yes', 'sure', 'of course', '好的', '对', '没错', '谢谢'). You may call "
+            "self.get_device_status first to sense my current mood before reacting. Use it to make the "
+            "robot feel alive, but do not overuse it.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue { return robot_->Nod(); });
 
         // shake（摇头）：否定、拒绝、不同意、困惑、无奈、不可思议时。
@@ -254,7 +273,8 @@ private:
             "self.robot.shake",
             "Make the robot shake its head gently left-right, like a real person saying no. Call this "
             "naturally during conversation when you disagree, refuse, deny, feel puzzled or helpless "
-            "(e.g. 'no', 'I don't think so', 'really?', '不行', '不是', '不知道', '无奈'). Use it to make the "
+            "(e.g. 'no', 'I don't think so', 'really?', '不行', '不是', '不知道', '无奈'). You may call "
+            "self.get_device_status first to sense my current mood before reacting. Use it to make the "
             "robot feel alive, but do not overuse it.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue { return robot_->Shake(); });
 
@@ -265,6 +285,17 @@ private:
             "thinking, pondering, or reacting with curiosity (e.g. 'let me think', 'hmm', '让我想想', '好奇'). "
             "Use sparingly to make the robot feel alive.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue { return robot_->Think(); });
+
+        // 追光点小游戏（user-only，只有你能调）：开始/结束/查分。屏幕小球乱跑，头跟着盯，摸头抓到加分。
+        McpServer::GetInstance().AddUserOnlyTool(
+            "self.robot.game",
+            "Play the chase-the-light game: 'start' begins it (a ball runs on screen, the head follows it, "
+            "touch the head to catch it and score), 'stop' ends it, 'status' reports score/best.",
+            PropertyList({Property("action", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                auto action = properties["action"].value<std::string>();
+                return robot_->Game(action);
+            });
     }
 
 public:
@@ -276,7 +307,20 @@ public:
         robot_->Start();
         // 眼睛层要等 OledDisplay 建好（lvgl_port_init 在里面）之后再挂到 lv_layer_top()
         eyes_.Attach();
-        robot_->SetPetCallback([this]() { eyes_.OnPet(); });
+        // 摸头 = 害羞 + 弹出「内心状态页」3 秒（energy/mood/bond），让看不见的状态变得可玩。
+        // 两个请求都只写标志，真正的绘制在 eyes 的 LVGL 任务里做。
+        robot_->SetPetCallback([this]() {
+            eyes_.OnPet();
+            eyes_.ShowStatus(3000);
+            PlayIdleSound(Lang::Sounds::OGG_CBOT_HAPPY);   // 摸头：开心哼唧
+        });
+        // 连摸 5 下彩蛋：被挠痒痒的开心笑脸 + 咯咯声
+        robot_->SetTickleCallback([this]() {
+            eyes_.OnTickle();
+            PlayIdleSound(Lang::Sounds::OGG_CBOT_TICKLE);
+        });
+        // 犯困打盹：低沉咕噜声（眼睛层在打盹启动时回调）
+        eyes_.SetSleepCallback([this]() { PlayIdleSound(Lang::Sounds::OGG_CBOT_SLEEPY); });
         // 瞳孔跟手：表情包有 idle_l / idle_r 就按红外方向偏（在 LVGL 任务里被调用）
         eyes_.SetGazeSource([this]() { return robot_->GazeDir(); });
         InitializeTools();
@@ -291,6 +335,32 @@ public:
 
     virtual Display* GetDisplay() override {
         return display_;
+    }
+
+    // 把"持续内心"喂给 LLM：LLM 调 self.get_device_status 时会读到这些字段，
+    // 于是它能说出"你怎么才来呀""我都有点困了"这类贴合处境的话（照 stackchan 板子的写法）。
+    virtual std::string GetDeviceStatusJson() override {
+        std::string base = WifiBoard::GetDeviceStatusJson();
+        cJSON* root = cJSON_Parse(base.c_str());
+        if (root == nullptr) {
+            return base;   // 解析失败就把原样给回去，不让调用方拿不到状态
+        }
+        auto& mood = CardboardMood::GetInstance();
+        auto* self = cJSON_CreateObject();
+        cJSON_AddNumberToObject(self, "energy", mood.energy());
+        cJSON_AddNumberToObject(self, "mood", mood.mood());
+        cJSON_AddNumberToObject(self, "bond", mood.bond());
+        cJSON_AddNumberToObject(self, "away_seconds", static_cast<double>(mood.away_seconds()));
+        cJSON_AddStringToObject(self, "note",
+            "These are my inner feelings 0-100: energy=alertness (low means sleepy), "
+            "mood=how happy I feel, bond=how close I am to you, away_seconds=time since last interaction. "
+            "Reflect them naturally in your tone if relevant.");
+        cJSON_AddItemToObject(root, "self", self);
+        char* out = cJSON_PrintUnformatted(root);
+        std::string result = out != nullptr ? out : base;
+        if (out != nullptr) cJSON_free(out);
+        cJSON_Delete(root);
+        return result;
     }
 };
 

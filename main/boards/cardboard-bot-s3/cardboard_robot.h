@@ -24,12 +24,15 @@
 #include <nvs.h>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <mutex>
 #include <string>
 
 #include "application.h"
 #include "config.h"
+#include "cardboard_mood.h"
+#include "cardboard_game.h"
 
 class CardboardRobot {
     // 动作关键帧：相对舵机中位的偏移（度）+ 这一帧持续毫秒。
@@ -72,6 +75,7 @@ public:
         ESP_ERROR_CHECK(gpio_config(&touch));
 
         LoadCalibration();
+        CardboardMood::GetInstance().Initialize();   // 持续内心：加载 NVS 状态（和校准分开的命名空间）
         pan_cur_ = pan_tgt_ = pan_center_;
         tilt_cur_ = tilt_tgt_ = tilt_center_;
 
@@ -134,6 +138,9 @@ public:
     // 注意：回调在 robot 任务里执行，实现必须只写标志、不要直接操作 LVGL。
     void SetPetCallback(std::function<void()> cb) { pet_callback_ = std::move(cb); }
 
+    // 连摸 5 下彩蛋的额外反馈（板子里让 OLED 做"被挠痒痒"的笑脸）。同样只写标志、不碰 LVGL。
+    void SetTickleCallback(std::function<void()> cb) { tickle_callback_ = std::move(cb); }
+
     // 手在左还是右（-1 左 / +1 右 / 0 没手）。只读两个防抖后的布尔，给屏幕上的瞳孔跟手用，
     // 在 LVGL 任务里被调用；写的是 robot 任务，但 bool 单字节读写在 S3 上是原子的，抖动无所谓。
     int GazeDir() const {
@@ -177,7 +184,43 @@ public:
     bool Shake() { return PlayAction(kShakeFrames, sizeof(kShakeFrames)/sizeof(kShakeFrames[0]), "摇头"); }
     bool Think() { return PlayAction(kThinkFrames, sizeof(kThinkFrames)/sizeof(kThinkFrames[0]), "思考歪头"); }
 
+    // 追光点互动游戏（user-only 工具 self.robot.game）：屏幕小球乱跑，头跟着盯，摸头抓到加分。
+    std::string Game(const std::string& action) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return GameLocked(action);
+    }
+    bool GameActive() const { return CbotGame().active.load(); }
+
 private:
+    // Game 的持锁实现：调用方必须已持有 mutex_。Behave 里的本地机关（双手挡红外）
+    // 已经在持锁状态，直接调这个免锁版本，避免 std::mutex 重复加锁死锁。
+    std::string GameLocked(const std::string& action) {
+        auto& g = CbotGame();
+        if (action == "start") {
+            LoadGameBest();
+            g.score.store(0);
+            g.ball_x.store(64);
+            g.ball_y.store(32);
+            game_seq_ = 0;
+            game_next_ball_at_ = 0;
+            g.active.store(true);
+            ESP_LOGI(TAG, "追光点游戏开始（最高分 %d）", g.best.load());
+        } else if (action == "stop") {
+            g.active.store(false);
+            SetState(kIdle);
+            SetTargets(pan_center_, tilt_center_);
+            ESP_LOGI(TAG, "追光点游戏结束，本局 %d 分", g.score.load());
+        } else if (action == "catch") {
+            // 由robot 内部"摸头抓到"调用保留位；外部通常不用
+        }
+        char json[128];
+        snprintf(json, sizeof(json),
+                      "{\"active\":%s,\"score\":%d,\"best\":%d,\"ball\":[%d,%d]}",
+                      g.active.load() ? "true" : "false", g.score.load(), g.best.load(),
+                      g.ball_x.load(), g.ball_y.load());
+        return json;
+    }
+
     // 真正启动动作帧序列；调用方必须已持有 mutex_（供 PlayAction 和 Loop 内调度共用）。
     bool StartActionLocked(const ActionFrame* frames, int count, const char* label) {
         if (stopped_ || calibrating_) return false;
@@ -197,21 +240,63 @@ private:
         return StartActionLocked(frames, count, label);
     }
 
+    // 排下一次空闲自发小动作：精力足间隔短（活泼），精力低间隔长（犯懒）。
+    void ScheduleIdleAct() {
+        const int e = CardboardMood::GetInstance().energy();
+        uint32_t lo = kIdleActMinLo, span = kIdleActSpanLo;
+        if (e >= 70) { lo = kIdleActMinHi; span = kIdleActSpanHi; }
+        else if (e >= 40) { lo = 9000; span = 9000; }
+        next_idle_act_at_ = Now() + lo + (esp_random() % span);
+    }
+
+    // ---- 追光点游戏 ----
+    void LoadGameBest() {
+        nvs_handle_t nvs;
+        if (nvs_open("cbot_mood", NVS_READONLY, &nvs) != ESP_OK) return;
+        int32_t best = 0;
+        if (nvs_get_i32(nvs, "game_best", &best) == ESP_OK) {
+            CbotGame().best.store(std::max(0, static_cast<int>(best)));
+        }
+        nvs_close(nvs);
+    }
+    void SaveGameBest(int best) {
+        nvs_handle_t nvs;
+        if (nvs_open("cbot_mood", NVS_READWRITE, &nvs) != ESP_OK) return;
+        nvs_set_i32(nvs, "game_best", best);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    // 每 1.1 秒把球移到一个新的随机位置（居中 20..108 / 12..52，别贴边看不见）。
+    // 头跟着球：球在左就转左、在上就抬头，幅度比红外跟随温和些。
+    void UpdateGameBall(uint32_t now) {
+        auto& g = CbotGame();
+        if (now >= game_next_ball_at_) {
+            game_next_ball_at_ = now + 1100;
+            g.ball_x.store(20 + esp_random() % 89);
+            g.ball_y.store(12 + esp_random() % 41);
+        }
+        const int dx = g.ball_x.load() - 64;
+        const int dy = 32 - g.ball_y.load();   // 屏幕 y 向下，抬头是 +
+        SetTargets(pan_center_ + dx * kTrackSwing / 64, tilt_center_ + dy * kTrackLift / 32);
+    }
+
     static constexpr const char* TAG = "CardboardRobot";
     static constexpr ledc_timer_t kTimer = LEDC_TIMER_1;
     static constexpr ledc_channel_t kPanChannel = LEDC_CHANNEL_2;
     static constexpr ledc_channel_t kTiltChannel = LEDC_CHANNEL_3;
     static constexpr int kDefaultCenter = 90;
     static constexpr int kPanMin = 30, kPanMax = 150, kTiltMin = 60, kTiltMax = 130;
-    static constexpr int kTrackSwing = 35, kTrackLift = 24, kPetNod = 20;
+    static constexpr int kTrackSwing = 35, kTrackLift = 24, kPetNod = 10;
     // kTrackLift 8 → 15 → 24（2026-12-13 夜）：实物上挡单边时水平转 35° 很明显，
     // 抬头 15° 用户仍反馈"幅度小"；15° 在 60–130 范围内安全，24°（90→114）也在范围内，
-    // 抬头动作要抬头才看得见。kPetNod 同步 15 → 20（摸头点头，90↔110）。
+    // 抬头动作要抬头才看得见。kPetNod 20 → 15 → 10（2026-12-18 夜）：用户两次反馈摸头点头幅度偏大，
+    // 最终定 10°（90↔100），含蓄不夸张。
     // 上限提醒：tilt_center_ 校准值若被调到 >110，+24 会撞 130 的软上限（SetTargets 会截住，不会烧机）。
     static constexpr uint32_t kIrSettle = 100, kLostHold = 2700;  // 跟丢 1.2 s 进 SEARCH，再停 1.5 s
 
     enum State { kIdle, kTrack, kSearch, kPet, kLook, kAct };
     static constexpr const char* kStateName[] = {"IDLE", "TRACK", "SEARCH", "PET", "LOOK", "ACT"};
+    // 注：挠痒痒彩蛋和自发小动作都复用 kAct + 一次性帧序列，不单独占状态。
     // 语音命令看向：转过去后保持 kLookHold 毫秒再回正常跟随（够用户看清，又不会一直定住）。
     static constexpr uint32_t kLookHold = 3000;
     // 说话时的本地微动作间隔（兜底，避免 LLM 没触发时头一直不动）：3.5~5.5 s 随机。
@@ -228,9 +313,28 @@ private:
         {0, -4, 220}, {0, 3, 200}, {0, 0, 220}};  // 含蓄小幅点头
     static constexpr ActionFrame kMicroTiltFrames[] = {
         {-6, 0, 260}, {0, 0, 240}};  // 含蓄微歪头
+    // 连摸 5 下彩蛋：像被挠痒痒一样左右躲闪 + 缩脖子（幅度中等，别甩飞）
+    static constexpr ActionFrame kTickleFrames[] = {
+        {-16, -6, 130}, {15, -4, 130}, {-12, -8, 120}, {11, -5, 120}, {-7, -3, 110}, {0, 0, 240}};
+    // 无目的小动作（没人理、空闲时自己来一下，像活物）：伸懒腰 / 打嗝 / 抖一下 / 好奇歪头
+    static constexpr ActionFrame kStretchFrames[] = {
+        {0, 14, 500}, {-10, 12, 260}, {10, 12, 260}, {0, 0, 400}};  // 伸懒腰：抬头再左右抻
+    static constexpr ActionFrame kHiccupFrames[] = {
+        {0, -9, 110}, {0, 0, 150}, {0, -6, 90}, {0, 0, 240}};        // 打嗝：猛地点两下
+    static constexpr ActionFrame kShiverFrames[] = {
+        {-9, 0, 80}, {8, 2, 80}, {-6, -2, 80}, {0, 0, 180}};         // 抖一下
+    static constexpr ActionFrame kCuriousFrames[] = {
+        {16, 8, 420}, {16, 8, 300}, {0, 0, 320}};                    // 好奇歪头盯一会儿
 
     static constexpr int kIrOnAcc = 45, kIrOffAcc = 10;   // 遮挡/移开的积分门槛（ms，见 AccumIr）
+    static constexpr uint32_t kBothIrHoldMs = 1500;       // 左右红外同时挡住多久 → 开关追光点游戏
     static constexpr uint32_t kTouchGap = 300;
+    // 连摸彩蛋：5 秒内连摸 5 下（含升降沿）触发挠痒痒
+    static constexpr uint32_t kTickleWindowMs = 5000;
+    static constexpr int kTickleCount = 5;
+    // 空闲自发小动作间隔：精力高时更活跃（6~12 s），精力低时懒（14~26 s）
+    static constexpr uint32_t kIdleActMinHi = 6000, kIdleActSpanHi = 6000;
+    static constexpr uint32_t kIdleActMinLo = 14000, kIdleActSpanLo = 12000;
     // 开机调试窗口（2026-12-13）：正式固件只在空闲时才动舵机，而配网/连不上服务器/正在听的时候
     // 状态都不是 kDeviceStateIdle，摸触摸、挡红外全被门控掉，看起来就像"传感器坏了"。
     // 开机 20 秒内忽略状态门控直接做动作（快照里标「调试窗口」），整机验收不用先等联网。
@@ -252,13 +356,22 @@ private:
     int act_count_ = 0, act_index_ = 0;
     uint32_t act_frame_at_ = 0;       // 当前帧开始时间
     uint32_t next_micro_at_ = 0;      // 下一次本地微动作时间（0 = 还没排）
+    uint32_t next_idle_act_at_ = 0;   // 下一次空闲自发小动作时间（0 = 还没排）
+    uint32_t both_ir_since_ = 0;      // 左右红外同时被挡住的起点（0 = 没在挡）
+    bool both_ir_latched_ = false;    // 本次长按已触发过开关，松开才复位
+    uint32_t game_next_ball_at_ = 0;  // 追光点：下一次移动球的时间
+    uint32_t game_seq_ = 0;           // 追光点：球的随机序列游标
     int micro_seq_ = 0;               // 微动作交替计数（点头/歪头轮换）
+    int idle_act_seq_ = 0;            // 自发小动作轮换计数
     bool speaking_ = false;           // 当前是否在说话（Loop 里从设备状态同步，供微动作调度用）
     int last_side_ = 0;  // -1 左，1 右
     State state_ = kIdle;
     bool calibrating_ = false, stopped_ = false, calibrated_ = false;
     int touches_ = 0;  // 开机以来摸到几次，给网关看
+    uint32_t pet_burst_first_ = 0;  // 连摸窗口的第一下时间
+    int pet_burst_count_ = 0;       // 连摸窗口内累计次数
     std::function<void()> pet_callback_;
+    std::function<void()> tickle_callback_;  // 连摸5下彩蛋：通知眼睛做笑脸
     std::mutex mutex_;
 
     static uint32_t Now() { return esp_timer_get_time() / 1000; }
@@ -368,8 +481,44 @@ private:
         touches_++;
         touch_ = raw;
         ESP_LOGI(TAG, "摸到了（第 %d 次，电平 %d）", touches_, raw ? 1 : 0);
+        CardboardMood::GetInstance().OnPet();          // 持续内心：亲密度/心情上升
+
+        // 追光点游戏中摸头 = 抓到：加分、刷新最高分、播抓到反馈，不再走下面的 PET/彩蛋。
+        if (CbotGame().active.load()) {
+            auto& g = CbotGame();
+            const int sc = g.score.load() + 1;
+            g.score.store(sc);
+            if (sc > g.best.load()) {
+                g.best.store(sc);
+                SaveGameBest(sc);
+            }
+            game_next_ball_at_ = 0;   // 立刻换球，给"抓到了"的即时反馈
+            ESP_LOGI(TAG, "★ 追光点抓到！本局 %d 分（最高 %d）", sc, g.best.load());
+            if (tickle_callback_) tickle_callback_();   // 复用开心笑脸
+            return;
+        }
+
+        // 连摸窗口：第一下记时间，窗口内累加；超出窗口重新开始。
+        if (pet_burst_first_ == 0 || now - pet_burst_first_ > kTickleWindowMs) {
+            pet_burst_first_ = now;
+            pet_burst_count_ = 1;
+        } else {
+            pet_burst_count_++;
+        }
+        const bool tickle = pet_burst_count_ >= kTickleCount;
+        if (tickle) {
+            pet_burst_first_ = 0;   // 触发后清零，避免同一次连摸反复触发
+            pet_burst_count_ = 0;
+            ESP_LOGI(TAG, "★ 连摸彩蛋：%d 秒内摸了 %d 下，触发被挠痒痒！", kTickleWindowMs / 1000, kTickleCount);
+            if (tickle_callback_) tickle_callback_();       // 笑脸
+            if (active) StartActionLocked(kTickleFrames, sizeof(kTickleFrames)/sizeof(kTickleFrames[0]), "彩蛋·挠痒痒");
+            return;
+        }
+
         if (pet_callback_) pet_callback_();   // 屏幕害羞：不受舵机门控影响，摸到就给反馈
-        if (active) SetState(kPet);
+        // 连摸不重置点头：已经在 kPet 里就别再 SetState（SetState 内部虽只在新状态才重置 state_at_，
+        // 这里显式挡一下，语义清楚）——一轮 2 秒的点头按第一次摸的时间走完，不会越摸越久。
+        if (active && state_ != kPet) SetState(kPet);
     }
 
     void ReadSensors(uint32_t now, bool active) {
@@ -379,6 +528,26 @@ private:
     }
 
     void Behave(uint32_t now) {
+        // 本地机关：两只"眼睛"（左右红外）同时被挡住 1.5 秒 → 开关追光点游戏。
+        // 控制台的 self.robot.game 是 user-only 工具，没有控制台时用这个物理入口也能玩。
+        // latch 防止按住期间反复开关；松开（任一红外移开）才复位。
+        if (ir_left_ && ir_right_) {
+            if (both_ir_since_ == 0) both_ir_since_ = now;
+            if (!both_ir_latched_ && now - both_ir_since_ >= kBothIrHoldMs) {
+                both_ir_latched_ = true;
+                GameLocked(CbotGame().active.load() ? "stop" : "start");
+                ESP_LOGI(TAG, "双手挡红外机关：%s追光点游戏", CbotGame().active.load() ? "进入" : "退出");
+            }
+        } else {
+            both_ir_since_ = 0;
+            both_ir_latched_ = false;
+        }
+        // 追光点游戏优先：头一直盯着球，不受红外/自发动作干扰（摸头抓到在 ReadTouch 里处理）。
+        if (CbotGame().active.load()) {
+            SetState(kIdle);
+            UpdateGameBall(now);
+            return;
+        }
         if (state_ == kPet) {
             // ★ 必须用 Now() 而不是主循环传进来的 now（2026-12-13 夜修）：
             // state_at_ 是在 SetState() 里用 Now() 写的，而 now 是这一轮循环开头取的，
@@ -413,6 +582,7 @@ private:
                 act_frames_ = nullptr;
                 SetState(kIdle);
                 next_micro_at_ = Now() + kMicroMin + (esp_random() % kMicroSpan);  // 排下一次微动作
+                next_idle_act_at_ = 0;  // 让 idle 分支重新排自发动作（精力决定间隔）
                 ESP_LOGI(TAG, "动作播完，恢复跟随（%u ms 后可能微动作）", (unsigned)(next_micro_at_ - Now()));
                 return;
             }
@@ -423,6 +593,8 @@ private:
         if (ir_left_ != ir_right_) {
             last_side_ = ir_left_ ? -1 : 1;
             last_seen_at_ = now;
+            next_idle_act_at_ = 0;  // 有手靠近，取消待排的自发动作
+            CardboardMood::GetInstance().OnInteract();   // 持续内心：刷新"有人理"
             SetState(kTrack);
             SetTargets(pan_center_ + last_side_ * kTrackSwing, tilt_center_ + kTrackLift);
             return;
@@ -450,6 +622,22 @@ private:
                     StartActionLocked(kMicroTiltFrames, sizeof(kMicroTiltFrames)/sizeof(kMicroTiltFrames[0]), "微动作·歪头");
                 }
                 return;
+            }
+            // 空闲自发小动作（2026-12-18）：没人理、没说话、纯待机时，隔一会儿自己来一下，
+            // 像伸懒腰/打嗝/抖一下/好奇歪头。频率随 energy：精力足更活泼，困了就懒得动。
+            if (!speaking_ && now - boot_at_ >= kDebugWindow) {
+                if (next_idle_act_at_ == 0) {
+                    ScheduleIdleAct();
+                } else if (Now() >= next_idle_act_at_) {
+                    next_idle_act_at_ = 0;
+                    switch (idle_act_seq_++ % 4) {
+                        case 0: StartActionLocked(kStretchFrames, sizeof(kStretchFrames)/sizeof(kStretchFrames[0]), "自发·伸懒腰"); break;
+                        case 1: StartActionLocked(kHiccupFrames, sizeof(kHiccupFrames)/sizeof(kHiccupFrames[0]), "自发·打嗝"); break;
+                        case 2: StartActionLocked(kShiverFrames, sizeof(kShiverFrames)/sizeof(kShiverFrames[0]), "自发·抖一下"); break;
+                        default: StartActionLocked(kCuriousFrames, sizeof(kCuriousFrames)/sizeof(kCuriousFrames[0]), "自发·好奇歪头"); break;
+                    }
+                    return;
+                }
             }
             SetTargets(pan_center_, tilt_center_);
         }
@@ -522,8 +710,11 @@ private:
             const bool active = ((idle || speaking || debugging || busy) && !calibrating_ && !stopped_);
             // 同步说话状态给微动作调度；刚进入说话时排第一次含蓄微动作（1~2 s 后）。
             if (speaking && !speaking_) {
+                CardboardMood::GetInstance().OnTalk();      // 持续内心：聊天耗神、心情微升、刷新"见过面"
                 next_micro_at_ = now + 1200 + (esp_random() % 800);
+                next_idle_act_at_ = 0;                      // 说话了就不做空闲自发动作
             }
+            CardboardMood::GetInstance().Tick();            // 持续内心：衰减 + 定期写 NVS（内部节流）
             if (!speaking) {
                 next_micro_at_ = 0;  // 不在说话就不做微动作
             }
