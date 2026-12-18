@@ -16,5 +16,10 @@ main/mmap_generate_emoji.h
 .cache
 *.pyc
 *.bin
+!main/boards/cardboard-bot-s3/assets/face.bin
 mmap_generate_*.h
 .clangd
+
+# cardboard-bot-s3 交付工程：以下三个文件必须随仓库分发，保证下载即编译
+!sdkconfig
+!dependencies.lock
