@@ -7,14 +7,16 @@
 // - 摸头（TTP223）点两下头：俯仰在中位和 +6° 之间每 0.3 s 换一次，2 s（宗主改成 +15°，6° 实物上看不出来，2026-11-28）
 // - 舵机每 15 ms 向目标走 1°；水平 30–150°，俯仰 60–130°；SG90 脉宽 500–2400 us、50 Hz
 // - 中位读原固件存在 NVS 的校准（命名空间 cbot：magic=0xCB0D、pan_c、tilt_c），没有就 90°
-// 宗主加的（2026-11-12 你定）：只在空闲时动；一开始听或说就停在原地并断开舵机信号（不嗡嗡响、不被麦克风收进去），
-// 回到空闲后从原地慢慢回中再接着跟随。
+// 门控（2026-11-12 定，2026-12-18 调整）：空闲(Idle)和说话(Speaking)时跟随红外，听(Listening)时停舵机。
+// - 听的时候停：舵机不嗡嗡响、不被麦克风收进去干扰识别；说完话回到空闲后从原地接着跟随。
+// - 说话时也跟随：喇叭在放音，舵机噪音不会被识别到，所以对话中也能跟着手势摇头（2026-12-18 用户要求）。
 // 校准（2026-11-28，照原工具的"舵机校准"面板，网关页面上点）：进入校准后不管在不在对话都通电，
 // 回到 90°、每次微调 1°、保存（写回原固件同一个 NVS cbot）、返回正常运行；急停断开两路舵机信号，恢复后才动。
 // 网关调 [user] 工具 self.robot.calibrate（AI 看不到），返回当前状态和摸头次数（后端看得到触摸有没有收到）。
 
 #include <driver/gpio.h>
 #include <driver/ledc.h>
+#include <esp_random.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -30,6 +32,10 @@
 #include "config.h"
 
 class CardboardRobot {
+    // 动作关键帧：相对舵机中位的偏移（度）+ 这一帧持续毫秒。
+    // 结构体必须在用到它的成员函数签名之前定义（C++ 名字查找顺序）。
+    struct ActionFrame { int16_t pan; int16_t tilt; uint16_t ms; };
+
 public:
     CardboardRobot() {
         ledc_timer_config_t timer = {};
@@ -137,7 +143,60 @@ public:
         return 0;
     }
 
+    // 语音命令"向左/右/上/下看"：直接把舵机转到对应方向并保持 kLookHold，
+    // 期间不受红外跟随干扰（Behave 里 kLook 分支优先），超时后自动回正常跟随。
+    // 返回 true 表示命令已接受。由 MCP 工具 self.robot.look 调用。
+    bool Look(const std::string& direction) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int pan = pan_center_, tilt = tilt_center_;
+        if (direction == "left") {
+            pan = pan_center_ - kTrackSwing;
+        } else if (direction == "right") {
+            pan = pan_center_ + kTrackSwing;
+        } else if (direction == "up") {
+            tilt = tilt_center_ + kTrackLift;
+        } else if (direction == "down") {
+            tilt = tilt_center_ - kTrackLift;
+        } else if (direction == "center" || direction == "front") {
+            // 回正，保持默认
+        } else {
+            ESP_LOGW(TAG, "不认识的看向方向：%s", direction.c_str());
+            return false;
+        }
+        SetTargets(pan, tilt);
+        look_until_ = Now() + kLookHold;
+        SetState(kLook);
+        ESP_LOGI(TAG, "语音命令看向 %s → pan=%d tilt=%d（保持 %u ms）", direction.c_str(), pan, tilt,
+                 (unsigned)kLookHold);
+        return true;
+    }
+
+    // 拟人动作：点头（肯定/同意/感谢）、摇头（否定/拒绝/困惑）、思考（歪头）。
+    // 由 LLM 通过 MCP 工具 self.robot.nod / shake / think 调用。
+    bool Nod() { return PlayAction(kNodFrames, sizeof(kNodFrames)/sizeof(kNodFrames[0]), "点头"); }
+    bool Shake() { return PlayAction(kShakeFrames, sizeof(kShakeFrames)/sizeof(kShakeFrames[0]), "摇头"); }
+    bool Think() { return PlayAction(kThinkFrames, sizeof(kThinkFrames)/sizeof(kThinkFrames[0]), "思考歪头"); }
+
 private:
+    // 真正启动动作帧序列；调用方必须已持有 mutex_（供 PlayAction 和 Loop 内调度共用）。
+    bool StartActionLocked(const ActionFrame* frames, int count, const char* label) {
+        if (stopped_ || calibrating_) return false;
+        act_frames_ = frames;
+        act_count_ = count;
+        act_index_ = 0;
+        act_frame_at_ = Now();
+        look_until_ = 0;
+        SetState(kAct);
+        ESP_LOGI(TAG, "动作 %s（%d 帧）", label, count);
+        return true;
+    }
+
+    // 外部 MCP 工具调用入口：自己加锁后转给 StartActionLocked。
+    bool PlayAction(const ActionFrame* frames, int count, const char* label) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return StartActionLocked(frames, count, label);
+    }
+
     static constexpr const char* TAG = "CardboardRobot";
     static constexpr ledc_timer_t kTimer = LEDC_TIMER_1;
     static constexpr ledc_channel_t kPanChannel = LEDC_CHANNEL_2;
@@ -151,8 +210,24 @@ private:
     // 上限提醒：tilt_center_ 校准值若被调到 >110，+24 会撞 130 的软上限（SetTargets 会截住，不会烧机）。
     static constexpr uint32_t kIrSettle = 100, kLostHold = 2700;  // 跟丢 1.2 s 进 SEARCH，再停 1.5 s
 
-    enum State { kIdle, kTrack, kSearch, kPet };
-    static constexpr const char* kStateName[] = {"IDLE", "TRACK", "SEARCH", "PET"};
+    enum State { kIdle, kTrack, kSearch, kPet, kLook, kAct };
+    static constexpr const char* kStateName[] = {"IDLE", "TRACK", "SEARCH", "PET", "LOOK", "ACT"};
+    // 语音命令看向：转过去后保持 kLookHold 毫秒再回正常跟随（够用户看清，又不会一直定住）。
+    static constexpr uint32_t kLookHold = 3000;
+    // 说话时的本地微动作间隔（兜底，避免 LLM 没触发时头一直不动）：3.5~5.5 s 随机。
+    static constexpr uint32_t kMicroMin = 3500, kMicroSpan = 2000;
+
+    // 点头/摇头幅度比红外跟随小一些，像"说话时的自然反应"而不是大幅甩头。
+    static constexpr ActionFrame kNodFrames[] = {
+        {0, -7, 200}, {0, 7, 200}, {0, -4, 170}, {0, 0, 220}};  // 点头：俯仰两个来回
+    static constexpr ActionFrame kShakeFrames[] = {
+        {-13, 0, 200}, {13, 0, 200}, {-8, 0, 170}, {0, 0, 220}};  // 摇头：水平两个来回
+    static constexpr ActionFrame kThinkFrames[] = {
+        {8, -3, 500}, {0, 0, 300}};  // 思考：微微歪头
+    static constexpr ActionFrame kMicroNodFrames[] = {
+        {0, -4, 220}, {0, 3, 200}, {0, 0, 220}};  // 含蓄小幅点头
+    static constexpr ActionFrame kMicroTiltFrames[] = {
+        {-6, 0, 260}, {0, 0, 240}};  // 含蓄微歪头
 
     static constexpr int kIrOnAcc = 45, kIrOffAcc = 10;   // 遮挡/移开的积分门槛（ms，见 AccumIr）
     static constexpr uint32_t kTouchGap = 300;
@@ -171,6 +246,14 @@ private:
     uint32_t touch_changed_at_ = 0, state_at_ = 0, last_seen_at_ = 0, step_at_ = 0;
     uint32_t boot_at_ = 0;
     uint32_t last_idle_log_at_ = 0;
+    uint32_t look_until_ = 0;  // 语音命令看向保持到什么时候（0 = 没有命令在看）
+    // 一次性动作序列（点头/摇头/思考/微动作）：指向帧数组，逐帧播放。
+    const ActionFrame* act_frames_ = nullptr;
+    int act_count_ = 0, act_index_ = 0;
+    uint32_t act_frame_at_ = 0;       // 当前帧开始时间
+    uint32_t next_micro_at_ = 0;      // 下一次本地微动作时间（0 = 还没排）
+    int micro_seq_ = 0;               // 微动作交替计数（点头/歪头轮换）
+    bool speaking_ = false;           // 当前是否在说话（Loop 里从设备状态同步，供微动作调度用）
     int last_side_ = 0;  // -1 左，1 右
     State state_ = kIdle;
     bool calibrating_ = false, stopped_ = false, calibrated_ = false;
@@ -306,6 +389,37 @@ private:
             if (t > 2000) SetState(kIdle);
             return;
         }
+        if (state_ == kLook) {
+            // 语音命令看向：保持目标角度不动，超时后回 IDLE 重新交给红外跟随。
+            // 注意用 Now()（不是传进来的 now）避免和 look_until_ 之间几毫秒的下溢。
+            if (Now() >= look_until_) {
+                look_until_ = 0;
+                SetState(kIdle);
+                ESP_LOGI(TAG, "看向保持结束，恢复红外跟随");
+            }
+            return;  // 保持期间 SetTargets 已在 Look() 里设好，这里不覆盖
+        }
+        if (state_ == kAct) {
+            // 一次性动作（点头/摇头/思考/微动作）：逐帧推进，每帧设置一个目标角度，
+            // 由 Step() 平滑转过去。帧序列放完回 IDLE。
+            const uint32_t t = Now() - act_frame_at_;
+            if (act_frames_ != nullptr && act_index_ < act_count_) {
+                if (t >= act_frames_[act_index_].ms) {
+                    act_index_++;
+                    act_frame_at_ = Now();
+                }
+            }
+            if (act_frames_ == nullptr || act_index_ >= act_count_) {
+                act_frames_ = nullptr;
+                SetState(kIdle);
+                next_micro_at_ = Now() + kMicroMin + (esp_random() % kMicroSpan);  // 排下一次微动作
+                ESP_LOGI(TAG, "动作播完，恢复跟随（%u ms 后可能微动作）", (unsigned)(next_micro_at_ - Now()));
+                return;
+            }
+            const ActionFrame& f = act_frames_[act_index_];
+            SetTargets(pan_center_ + f.pan, tilt_center_ + f.tilt);
+            return;
+        }
         if (ir_left_ != ir_right_) {
             last_side_ = ir_left_ ? -1 : 1;
             last_seen_at_ = now;
@@ -326,6 +440,17 @@ private:
         }
         if (state_ != kTrack) {
             SetState(kIdle);
+            // 说话中没人理、也没红外目标时，每隔几秒做一个含蓄的小动作（本地兜底，
+            // 让 LLM 没调用 nod/shake 时头也不会一直僵着）。听(Listening)时不做。
+            if (speaking_ && next_micro_at_ && Now() >= next_micro_at_) {
+                next_micro_at_ = 0;
+                if ((micro_seq_++ % 2) == 0) {
+                    StartActionLocked(kMicroNodFrames, sizeof(kMicroNodFrames)/sizeof(kMicroNodFrames[0]), "微动作·点头");
+                } else {
+                    StartActionLocked(kMicroTiltFrames, sizeof(kMicroTiltFrames)/sizeof(kMicroTiltFrames[0]), "微动作·歪头");
+                }
+                return;
+            }
             SetTargets(pan_center_, tilt_center_);
         }
     }
@@ -384,10 +509,25 @@ private:
                  (unsigned)(kDebugWindow / 1000));
         while (true) {
             const uint32_t now = Now();
-            const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+            const auto device_state = Application::GetInstance().GetDeviceState();
+            const bool idle = device_state == kDeviceStateIdle;
+            // 说话时（Speaking=6）喇叭在放音，舵机转动不会被麦克风收进去 → 恢复红外跟随。
+            // 听你说话时（Listening=5）仍停舵机，避免嗡嗡声干扰语音识别。
+            const bool speaking = device_state == kDeviceStateSpeaking;
             const bool debugging = now - boot_at_ < kDebugWindow;
             std::unique_lock<std::mutex> lock(mutex_);
-            const bool active = (idle || debugging) && !calibrating_ && !stopped_;
+            // 看向/拟人动作（kLook/kAct）是一次性明确动作：即便此刻切到 Listening，也要让它们播完，
+            // 不能被"听的时候停舵机"门控打断。所以把这两个状态并进 active。
+            const bool busy = state_ == kLook || state_ == kAct;
+            const bool active = ((idle || speaking || debugging || busy) && !calibrating_ && !stopped_);
+            // 同步说话状态给微动作调度；刚进入说话时排第一次含蓄微动作（1~2 s 后）。
+            if (speaking && !speaking_) {
+                next_micro_at_ = now + 1200 + (esp_random() % 800);
+            }
+            if (!speaking) {
+                next_micro_at_ = 0;  // 不在说话就不做微动作
+            }
+            speaking_ = speaking;
             ReadSensors(now, active);
             if (stopped_) {
                 // 急停：信号已断，什么都不做
@@ -396,23 +536,22 @@ private:
             } else if (active) {
                 if (!enabled_) {
                     Enable();
-                    ESP_LOGI(TAG, "空闲，舵机开始动");
+                    ESP_LOGI(TAG, "空闲/说话中，舵机开始动（状态=%d）", (int)device_state);
                 }
                 Behave(now);
             } else if (enabled_) {
                 SetTargets(pan_cur_, tilt_cur_);  // 停在原地
                 SetState(kIdle);
                 Release();
-                ESP_LOGI(TAG, "在听或在说（状态=%d），舵机停住、断开信号",
-                         (int)Application::GetInstance().GetDeviceState());
+                ESP_LOGI(TAG, "在听（状态=%d），舵机停住、断开信号", (int)device_state);
             }
             Step(now);
-            // 每 5 秒打一次传感器快照（2026-12-13）：把"读到没读到"和"被状态门控"分开。
-            // 设备状态 3 = 空闲（只有空闲才动）；触摸原始=1 表示 GPIO15 当前高电平（摸到/模块空闲为高）。
+            // 每 5 秒打一次传感器快照：把"读到没读到"和"被状态门控"分开。
+            // 设备状态：3=空闲、5=在听(停)、6=在说(跟随)；触摸原始=1 表示 GPIO15 当前高电平。
             if (now - last_idle_log_at_ > 5000) {
                 last_idle_log_at_ = now;
                 ESP_LOGI(TAG, "快照 状态=%d 左红外=%d 右红外=%d 触摸原始=%d 摸到%d次 %s%s pan=%d tilt=%d",
-                         (int)Application::GetInstance().GetDeviceState(), ir_left_ ? 1 : 0,
+                         (int)device_state, ir_left_ ? 1 : 0,
                          ir_right_ ? 1 : 0, gpio_get_level(TOUCH_GPIO) == 1 ? 1 : 0, touches_,
                          active ? "运行" : "禁用", debugging ? "（调试窗口）" : "", pan_cur_, tilt_cur_);
             }

@@ -225,6 +225,46 @@ private:
                 return robot_->Calibrate(properties["action"].value<std::string>(),
                                          properties["pan"].value<int>(), properties["tilt"].value<int>());
             });
+
+        // 语音命令看向：用户说"向左/右/上/下看"时，LLM 调用此工具转头并看向对应方向。
+        // 用 AddTool（AI 可见），不是 user-only。
+        McpServer::GetInstance().AddTool(
+            "self.robot.look",
+            "Control the robot head to look in a direction when the user asks to look left, right, up, "
+            "down, or face front/center. Call this for commands like 'look left', 'turn right', 'look up', "
+            "'look down', 'look at me/front'. Args: direction = left | right | up | down | center.",
+            PropertyList({Property("direction", kPropertyTypeString)}),
+            [this](const PropertyList& properties) -> ReturnValue {
+                auto dir = properties["direction"].value<std::string>();
+                return robot_->Look(dir);
+            });
+
+        // 拟人动作：让机器人说话时有身体的反应，更像活的。LLM 自己根据语境判断该不该调用。
+        // nod（点头）：肯定、同意、确认、感谢、开心、夸奖对方时。
+        McpServer::GetInstance().AddTool(
+            "self.robot.nod",
+            "Make the robot nod its head gently, like a real person nodding. Call this naturally during "
+            "conversation when you agree, confirm, thank someone, praise, or say something affirmative "
+            "(e.g. 'yes', 'sure', 'of course', '好的', '对', '没错', '谢谢'). Use it to make the robot feel "
+            "alive, but do not overuse it.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue { return robot_->Nod(); });
+
+        // shake（摇头）：否定、拒绝、不同意、困惑、无奈、不可思议时。
+        McpServer::GetInstance().AddTool(
+            "self.robot.shake",
+            "Make the robot shake its head gently left-right, like a real person saying no. Call this "
+            "naturally during conversation when you disagree, refuse, deny, feel puzzled or helpless "
+            "(e.g. 'no', 'I don't think so', 'really?', '不行', '不是', '不知道', '无奈'). Use it to make the "
+            "robot feel alive, but do not overuse it.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue { return robot_->Shake(); });
+
+        // think（歪头思考）：思考、疑惑、好奇地打量时。
+        McpServer::GetInstance().AddTool(
+            "self.robot.think",
+            "Make the robot tilt its head slightly as if thinking or curious. Call this when you are "
+            "thinking, pondering, or reacting with curiosity (e.g. 'let me think', 'hmm', '让我想想', '好奇'). "
+            "Use sparingly to make the robot feel alive.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue { return robot_->Think(); });
     }
 
 public:
